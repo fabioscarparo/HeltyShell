@@ -51,7 +51,7 @@ The adapter is powered over USB, so the 24 V terminals of the unit (1 and 2) sta
 
 If the unit does not respond, swap A and B: manufacturers do not label the two lines consistently, and swapping them does no harm.
 
-The RS-485 bus must have **a single master**. If another Modbus gateway is connected to the unit, for example an ESPHome device, disconnect it while HeltyShell is in use.
+The RS-485 bus must have **a single master**. If another Modbus gateway is connected to the unit, for example an ESPHome device, disconnect it while HeltyShell is in use. On tested Green PCB units the built-in front control panel continues to work alongside a Modbus master, though Helty's newer Flow120 datasheet notes that some control panel configurations are disabled when Modbus RTU is used.
 
 ### Running
 
@@ -84,8 +84,8 @@ helty[2]> status
   Mode                Off  (0)
   Indoor temp.        21.6 °C
   Outdoor temp.       18.0 °C
-  Filter air          219.7 m³
-  Total air           219.7 m³
+  Filter air          21970 m³
+  Total air           21970 m³
   Alarms              none
 helty[2]> config
   PCB                 Green
@@ -148,6 +148,7 @@ Mode names also work as commands on their own: `v1` to `v4`, `boost` for Hyper, 
 | `identify` | Finds the unit on the bus and checks its model |
 | `scan [from] [to]` | Lists every slave that responds and its model (default 1-247) |
 | `id [n]` | Shows or changes the slave address, checking the model |
+| `model [flow40\|flow120\|clear]` | Shows or sets the unit model profile (nominal airflow, power, heat recovery, noise and filters) |
 | `port [path]` | Shows the current and available ports, or opens another one |
 | `timeout [seconds]` | Shows or changes the response timeout |
 | `debug [on\|off]` | Shows the Modbus frames sent and received |
@@ -195,6 +196,7 @@ Reading never changes anything: `status`, `monitor`, `dump`, `read` and `scan` a
 |---|---|---|
 | `--port`, `-p` | detected automatically | Serial port |
 | `--id`, `-a` | found automatically | Slave address of the unit (1-247) |
+| `--model`, `-m` | saved profile (or none) | Unit model profile for nominal specs (`flow40` or `flow120`) |
 | `--baud`, `-b` | `19200` | Baud rate |
 | `--parity`, `-P` | `N` | Parity: `N`, `E` or `O` |
 | `--timeout`, `-t` | `0.5` | Response timeout in seconds |
@@ -233,12 +235,12 @@ Helty ships Flow units with two PCB revisions: **Green PCB** and **Blue PCB** (*
 | IR 1004 | Relative humidity | `×0.1 %` (fallback `400` = `40.0 %` when sensor is not fitted) |
 | IR 1005 | CO2eq / CO2 | `ppm` (when CO2 sensor is fitted) |
 | IR 1006 | Alarms and status flags | 16-bit bitmask, see below |
-| IR 1010 | Partial filter air counter | `×0.1 m³` |
+| IR 1010 | Partial filter air counter | `×10 m³` (Helty's table writes `10^-1 mc`, meaning raw = m³ / 10) |
 | IR 1011 | Temperature? | `×0.1 °C` (observed equal to IR 1000) |
 | IR 1012 | Firmware version | e.g. `117` |
 | IR 1013 | Product ID (PID) | `0x1102` on tested Flow40 and Flow120 (Green PCB) |
 | IR 1015 | VOC / IAQ | `ppb` or VOC index (when sensor is fitted) |
-| IR 1020 | Total air volume counter | `×0.1 m³` |
+| IR 1020 | Total air volume counter | `×10 m³` (raw = m³ / 10, up to 655350 m³) |
 
 The alarm and status register (`IR 1006`) uses all 16 bits:
 
@@ -259,9 +261,9 @@ The alarm and status register (`IR 1006`) uses all 16 bits:
 | `0x1000` | Humidity sensor not fitted | Info |
 | `0x2000` | Free-cooling active | Status |
 | `0x4000` | CO2/VOC sensor not fitted | Info |
-| `0x8000` | Automatic free-cooling (Blue PCB only) | Status |
+| `0x8000` | Automatic free-cooling (Helty's sheet says Blue PCB only, also active on tested Green PCB fw 117) | Status |
 
-`status` and `monitor` inspect `0x1000` and `0x4000` dynamically: humidity, CO2 and VOC are displayed only when the corresponding sensor is fitted, and operational status flags (`0x0800`, `0x2000`, `0x8000`) are shown as active functions rather than alarms.
+`status` and `monitor` inspect `0x1000` and `0x4000` dynamically: humidity, CO2 and VOC are displayed only when the corresponding sensor is fitted, and operational status flags (`0x0800`, `0x2000`, `0x8000`) are shown as active functions rather than alarms. On a healthy unit without humidity/CO2 sensors, `IR 1006` normally reads `0x5000` (`20480`) with automatic free-cooling off, and `0xD000` (`53248`) when automatic free-cooling is enabled.
 
 #### Holding registers (`FC 03` / `FC 06`)
 
@@ -281,7 +283,26 @@ The alarm and status register (`IR 1006`) uses all 16 bits:
 | HR 1101 | `0-1` | Free-cooling mode (`0` manual, `1` auto) | no | yes |
 | HR 1117 | `1-254` | Modbus slave ID (default `2`) | no | yes |
 
-*\*Helty's documentation marks `HR 1051` as Blue PCB only, but it also responds (`20` min) on tested Green PCB units.*
+*\*Helty's documentation marks `HR 1051` as Blue PCB only, but it also responds (`20` min) on tested Green PCB Flow40 and Flow120 units. `HR 1060` is confirmed writable on Green PCB (bit `0x01` toggles automatic free-cooling and updates `IR 1006` bit `0x8000`; bit `0x04` is saved by the board, though Flow40 standard panels ignore panel LED off, while Flow120 lists Panel LED On/Off as supported).*
+
+### Flow40 vs Flow120 specifications
+
+Because both Flow40 and Flow120 (Green PCB, firmware 117) report the same product ID (`0x1102`), HeltyShell cannot distinguish them over Modbus alone. Setting an optional profile with `model flow40` or `model flow120` (remembered per port and slave in `.helty_state.json`, or passed with `--model`) adds nominal datasheet specs to `mode`, `status` and `info`.
+
+| Mode (`HR 1000`) | Flow40 airflow / power / recovery / sound (3 m) | Flow120 airflow / power / recovery / sound (3 m) |
+|---|---|---|
+| Night (`6`) | 8 m³/h · 2 W · 91% · 14.5 dB(A) | 13 m³/h · 3 W · 88% · 18.5 dB(A) |
+| Speed 1 (`1`) | 10 m³/h · 4 W · 91% · 15.0 dB(A) | 30 m³/h · 6 W · 82% · 19.5 dB(A) |
+| Speed 2 (`2`) | 17 m³/h · 6 W · 80% · 20.9 dB(A) | 45 m³/h · 9 W · 75% · 23.5 dB(A) |
+| Speed 3 (`3`) | 26 m³/h · 9 W · 76% · 26.3 dB(A) | 60 m³/h · 13 W · 72% · 28.5 dB(A) |
+| Speed 4 (`4`) | 37 m³/h · 18 W · 70% · 34.5 dB(A) | 80 m³/h · 16.3 W · 68% · 35.5 dB(A) |
+| Hyper (`5`) | 42 m³/h · 20 W · 68% · 37.5 dB(A) | 120 m³/h · 39 W · 57% · 42.5 dB(A) |
+
+Additional datasheet notes:
+
+- **Filters**: Flow40 uses `ePM2.5 65% + Coarse 90%` (intake) and `Coarse 70%` (exhaust). Flow120 / 120H / C120 use `ePM2.5 65% (F7)` (intake, optional `ePM1 80% (F9)`) and `Coarse 60% (G1)` (exhaust).
+- **Power and dimensions**: both run on 230 V AC (24 V DC internal); Flow40 draws up to 0.15 A (108 x 408 x 253 mm, 4 kg), Flow120 up to 0.3 A (160 x 920 x 286 mm, 10 kg). Flow30 does not support Modbus RTU.
+- **Sensors and control panel**: external CO2/IAQ monitors require the Cloud control panel; standard-panel units therefore report the CO2/VOC missing-sensor bit (`0x4000`). Although Helty's Flow120 datasheet notes that Modbus RTU disables the control panel on some configurations, on tested Green PCB units the standard front panel and an ESPHome Modbus master work simultaneously.
 
 ### Finding the unit
 
@@ -303,7 +324,7 @@ The shell keeps its files next to the script:
 
 | File | Content |
 |---|---|
-| `.helty_state.json` | Remembered port and address, time of the last write |
+| `.helty_state.json` | Remembered port, address, model profile and time of the last write |
 | `.helty_history` | Command history |
 | `helty_writes.log` | One line per write attempt |
 
@@ -339,7 +360,7 @@ test_helty_shell.py      tests against simulated Helty Flow units (Green and Blu
 
 HeltyShell has been developed and tested on macOS with a **Flow40** and a **Flow120** (both Green PCB, firmware 117, PID `0x1102`) using USB-RS485 adapters. Linux uses the same `termios` interfaces and its device names are recognised, but it has not been tried with real hardware. Windows is not supported.
 
-Blue PCB support (`config`, PCB auto-detection, Blue-specific registers and `IR 1006` bit `0x8000`) is implemented from Helty's official Modbus register documentation and covered by the simulated test suite, but has not yet been tested against a physical Blue PCB unit.
+Blue PCB support (`config`, PCB auto-detection and Blue-specific registers) is implemented from Helty's official Modbus register documentation and covered by the simulated test suite, but has not yet been tested against a physical Blue PCB unit.
 
 Only PID `0x1102` is recognised out of the box. Other Helty units or firmware revisions that expose a different PID (or omit `IR 1013`) can be used with `--ignore-pid`.
 

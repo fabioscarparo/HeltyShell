@@ -50,7 +50,7 @@ import sys
 import termios
 import time
 from datetime import datetime
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # -----------------------------------------------------------------------------
 # Protocol constants (HDRP / HDAP)
@@ -90,11 +90,11 @@ IR_T_EXT = 1001                # outdoor temperature, signed tenths of °C
 IR_HUMIDITY = 1004             # relative humidity, tenths of % (valid when humidity sensor is fitted)
 IR_CO2 = 1005                  # CO2eq / CO2, ppm (valid when CO2 sensor is fitted)
 IR_ALARMS = 1006               # alarm and status bitmask (bits in ALARM_BITS)
-IR_FILTER_MC = 1010            # partial filter air counter, tenths of m³
+IR_FILTER_MC = 1010            # partial filter air counter, tens of m³ (m³ = raw * 10)
 IR_FW = 1012                   # firmware version
 IR_PID = 1013                  # product ID of the device
 IR_VOC = 1015                  # VOC / IAQ, ppb or VOC index (valid when CO2/VOC sensor is fitted)
-IR_TOTAL_MC = 1020             # total air counter, tenths of m³
+IR_TOTAL_MC = 1020             # total air counter, tens of m³ (m³ = raw * 10)
 IR_LAST = 1020                 # last application input register read by snapshot()
 
 # Values of HR_STATUS
@@ -118,18 +118,56 @@ MODE_ALIASES: Dict[str, int] = {
     "freecooling": 7, "free": 7, "fc": 7,
 }
 
+# Nominal specifications from Helty's official datasheets (optional user-selected
+# profile, since Flow40 and Flow120 share PID 0x1102).
+# Each mode maps to (airflow m³/h, power W, heat recovery %, sound pressure at 3 m dB(A)).
+MODEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "flow40": {
+        "name": "Helty Flow40",
+        "filters": "intake ePM2.5 65% + Coarse 90%, exhaust Coarse 70%",
+        "modes": {
+            1: (10, 4, 91, 15.0),
+            2: (17, 6, 80, 20.9),
+            3: (26, 9, 76, 26.3),
+            4: (37, 18, 70, 34.5),
+            5: (42, 20, 68, 37.5),
+            6: (8, 2, 91, 14.5),
+        },
+    },
+    "flow120": {
+        "name": "Helty Flow120",
+        "filters": "intake ePM2.5 65% (F7), exhaust Coarse 60% (G1)",
+        "modes": {
+            1: (30, 6, 82, 19.5),
+            2: (45, 9, 75, 23.5),
+            3: (60, 13, 72, 28.5),
+            4: (80, 16.3, 68, 35.5),
+            5: (120, 39, 57, 42.5),
+            6: (13, 3, 88, 18.5),
+        },
+    },
+}
+
+# Aliases accepted by 'model' and --model
+MODEL_ALIASES: Dict[str, str] = {
+    "flow40": "flow40", "40": "flow40",
+    "flow120": "flow120", "120": "flow120",
+    "flow120h": "flow120", "120h": "flow120",
+    "flowc120": "flow120", "c120": "flow120",
+}
+
 # Informational and operational status bits in IR 1006
 FLAG_FREE_HEATING = 0x0800     # free-heating currently running
 FLAG_NO_HUMIDITY = 0x1000      # humidity sensor not fitted (IR 1004 holds a fallback value, e.g. 400)
 FLAG_FREE_COOLING = 0x2000     # free-cooling currently running
 FLAG_NO_CO2 = 0x4000           # CO2/VOC sensor not fitted (IR 1005 and IR 1015 read 0)
-FLAG_AUTO_FC_BLUE = 0x8000     # automatic free-cooling enabled (Blue PCB only)
+FLAG_AUTO_FC = 0x8000          # automatic free-cooling enabled (observed on Green PCB fw 117 too, not Blue only)
 
 # Operational status bits shown in 'status' when active (not alarms)
 STATUS_FLAGS: List[Tuple[int, str]] = [
     (FLAG_FREE_HEATING, "Free-heating"),
     (FLAG_FREE_COOLING, "Free-cooling"),
-    (FLAG_AUTO_FC_BLUE, "Auto free-cooling"),
+    (FLAG_AUTO_FC, "Auto free-cooling"),
 ]
 
 # Bits of IR 1006: (mask, description, True = alarm / False = status or information)
@@ -151,7 +189,7 @@ ALARM_BITS: List[Tuple[int, str, bool]] = [
     (0x1000, "Humidity sensor not fitted", False),
     (0x2000, "Free-cooling active", False),
     (0x4000, "CO2/VOC sensor not fitted", False),
-    (0x8000, "Automatic free-cooling (Blue PCB)", False),
+    (0x8000, "Automatic free-cooling", False),
 ]
 
 # Faults for which starting the unit requires an explicit confirmation
@@ -176,13 +214,13 @@ IR_LABELS: Dict[int, str] = {
     1004: "Relative humidity (×0.1 %)",
     1005: "CO2eq / CO2 (ppm)",
     1006: "Alarms and status flags (bitmask)",
-    1010: "Filter partial air counter (×0.1 m³)",
+    1010: "Filter partial air counter (×10 m³)",
     1011: "temperature? (×0.1 °C)",
     1012: "Firmware version",
     1013: "PID",
     1014: "unknown",
     1015: "VOC / IAQ (ppb or VOC index)",
-    1020: "Total air counter (×0.1 m³)",
+    1020: "Total air counter (×10 m³)",
 }
 
 HR_LABELS: Dict[int, str] = {
@@ -239,7 +277,7 @@ PID_ATTEMPTS = 2                     # reads of IR 1013 before the PID is consid
 
 # The shell's files live next to the script.
 # STATE_FILE (JSON): "port" last port where the unit was found, "slaves" {port: address},
-# "last_write" epoch of the last write.
+# "models" {"port:slave": "flow40"|"flow120"}, "last_write" epoch of the last write.
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(SCRIPT_DIR, ".helty_state.json")
 WRITE_LOG = os.path.join(SCRIPT_DIR, "helty_writes.log")
@@ -333,8 +371,8 @@ def fmt_humidity(raw: int) -> str:
 
 
 def fmt_mc(raw: int) -> str:
-    """Formats an air volume counter (tenths of m³), for example "219.7 m³"."""
-    return f"{raw / 10:.1f} m³"
+    """Formats an air volume counter (tens of m³, m³ = raw * 10), for example "21970 m³"."""
+    return f"{raw * 10} m³"
 
 
 def describe_sensors(alarms: Optional[int]) -> str:
@@ -352,6 +390,24 @@ def describe_sensors(alarms: Optional[int]) -> str:
 def fmt_s(v: float) -> str:
     """Formats a duration in seconds, for example "0.5 s"."""
     return f"{v:g} s"
+
+
+def fmt_w(w: float) -> str:
+    """Formats electrical power in watts, for example "6 W" or "16.3 W"."""
+    return f"{w:g} W"
+
+
+def fmt_mode_spec(model: Optional[str], mode: int, detailed: bool = False) -> str:
+    """Formats nominal datasheet specs for model and mode, or "" if unavailable."""
+    if not model or model not in MODEL_SPECS:
+        return ""
+    spec = MODEL_SPECS[model]["modes"].get(mode)
+    if not spec:
+        return ""
+    flow, power, recovery, sound = spec
+    if detailed:
+        return f"{flow:>3} m³/h · {fmt_w(power):>6} · {recovery:>2}% · {sound:4.1f} dB(A)"
+    return f"{flow} m³/h, {fmt_w(power)}, {recovery}%, {sound:.1f} dB(A)"
 
 
 def mode_name(v: int) -> str:
@@ -818,6 +874,7 @@ class HeltyShell(cmd.Cmd):
             ("identify", "finds and checks the unit on the bus"),
             ("scan [from] [to]", "lists every slave that responds (default 1-247)"),
             ("id [n]", "shows or changes the slave address"),
+            ("model [flow40|flow120|clear]", "shows or sets the unit model profile"),
             ("port [path]", "shows or changes the serial port"),
             ("timeout [seconds]", "shows or changes the response timeout"),
             ("debug [on|off]", "shows the Modbus frames sent and received"),
@@ -838,6 +895,8 @@ class HeltyShell(cmd.Cmd):
         self.parity: str = args.parity.upper()
         self.id_explicit: bool = args.id is not None    # address chosen by the user: identify looks nowhere else
         self.slave: int = args.id if args.id is not None else DEFAULT_SLAVE
+        self.model_override: Optional[str] = MODEL_ALIASES.get(args.model.lower()) if args.model else None
+        self.session_models: Dict[Tuple[str, int], Optional[str]] = {}  # fallback if STATE_FILE is read-only
         self.timeout: float = args.timeout
         self.debug: bool = args.debug
         self.read_only: bool = args.read_only
@@ -852,6 +911,38 @@ class HeltyShell(cmd.Cmd):
         self.started = False       # preloop already ran: cmdloop restarts after each Ctrl+C
         self.running = False       # True between precmd and postcmd
         self._update_prompt()
+
+    def current_model(self) -> Optional[str]:
+        """Returns the active model profile ('flow40', 'flow120', or None) for the current unit."""
+        if self.model_override is not None:
+            return self.model_override
+        key = (self.port_path or "", self.slave)
+        if key in self.session_models:
+            return self.session_models[key]
+        if self.port_path:
+            models = load_state().get("models")
+            if isinstance(models, dict):
+                saved = models.get(f"{self.port_path}:{self.slave}")
+                if isinstance(saved, str) and saved in MODEL_SPECS:
+                    return saved
+        return None
+
+    def save_model_profile(self, model: Optional[str]) -> bool:
+        """Persists (or clears when None) the model profile for the current (port, slave)."""
+        self.model_override = None
+        key = (self.port_path or "", self.slave)
+        self.session_models[key] = model
+        if not self.port_path:
+            return True
+        state = load_state()
+        models = state.get("models") if isinstance(state.get("models"), dict) else {}
+        skey = f"{self.port_path}:{self.slave}"
+        if model is None:
+            models.pop(skey, None)
+        else:
+            models[skey] = model
+        state["models"] = models
+        return save_state(state)
 
     # -- output --------------------------------------------------------------
     def out(self, s: str = "") -> None:
@@ -1444,6 +1535,10 @@ class HeltyShell(cmd.Cmd):
         voc = regs[IR_VOC - IR_FIRST]
         total_mc = regs[IR_TOTAL_MC - IR_FIRST]
         self.row("Mode", bold(f"{mode_name(mode)}") + dim(f"  ({mode})"))
+        model = self.current_model()
+        nominal = fmt_mode_spec(model, mode)
+        if nominal and model:
+            self.row("Nominal", f"{nominal}" + dim(f"  ({MODEL_SPECS[model]['name']})"))
         self.row("Indoor temp.", fmt_temp(t_amb) if t_amb is not None else "n/a")
         self.row("Outdoor temp.", fmt_temp(t_ext) if t_ext is not None else "n/a")
         if alarms is not None:
@@ -1507,9 +1602,12 @@ class HeltyShell(cmd.Cmd):
         a = arg.strip().lower()
         if not a:
             current = self.read_mode()
+            model = self.current_model()
             for v, name in MODES.items():
                 mark = green("●") if v == current else " "
-                self.out(f"  {mark} {v}  {name}")
+                spec = fmt_mode_spec(model, v, detailed=True)
+                extra = f"  {dim(spec)}" if spec else ""
+                self.out(f"  {mark} {v}  {name:<12}{extra}".rstrip())
             return
         if a in MODE_ALIASES:
             value = MODE_ALIASES[a]
@@ -1585,7 +1683,7 @@ class HeltyShell(cmd.Cmd):
         """alarms - alarm and status register (IR 1006) bit by bit."""
         v = self.need_client().read_registers("ir", IR_ALARMS, 1)[0]
         self.out(f"  IR 1006 = {v} (0x{v:04X})")
-        status_mask = FLAG_FREE_HEATING | FLAG_FREE_COOLING | FLAG_AUTO_FC_BLUE
+        status_mask = FLAG_FREE_HEATING | FLAG_FREE_COOLING | FLAG_AUTO_FC
         for bit, name, real in ALARM_BITS:
             on = bool(v & bit)
             if on:
@@ -1612,6 +1710,12 @@ class HeltyShell(cmd.Cmd):
         fw, pid = self.read_ir_block(IR_FW, 2)
         self.row("Firmware", str(fw) if fw is not None else "n/a")
         self.row("PID", decode_pid(pid) if pid is not None else "n/a")
+        model = self.current_model()
+        if model:
+            self.row("Model profile", MODEL_SPECS[model]["name"])
+            self.row("Filters", MODEL_SPECS[model]["filters"])
+        else:
+            self.row("Model profile", dim("not set (use 'model flow40' or 'model flow120')"))
         try:
             pcb = self.detect_pcb()
             pcb_txt = PCB_NAMES[pcb] if pcb in PCB_NAMES else "unknown"
@@ -1815,6 +1919,45 @@ class HeltyShell(cmd.Cmd):
         self.adopt(v, pid)
 
     @guarded
+    def do_model(self, arg: str) -> None:
+        """model [flow40|flow120|clear] - shows or sets the unit model profile for nominal specs.
+
+        Flow40 and Flow120 share PID 0x1102, so setting the profile lets 'mode',
+        'status' and 'info' display nominal airflow, power, heat recovery, sound
+        pressure (at 3 m) and filter classes from Helty's datasheets. Saved per
+        (port, slave) in .helty_state.json.
+        """
+        a = arg.strip().lower()
+        if not a:
+            model = self.current_model()
+            if not model:
+                self.out("Model profile: not set.")
+                self.hint("Choose one with 'model flow40' or 'model flow120' (or --model).")
+                return
+            info = MODEL_SPECS[model]
+            self.row("Model profile", bold(info["name"]) + dim(f"  ({model})"))
+            self.row("Filters", info["filters"])
+            self.out(dim("  Nominal specs per mode (airflow, power, heat recovery, sound at 3 m):"))
+            for v in (6, 1, 2, 3, 4, 5):
+                spec = fmt_mode_spec(model, v, detailed=True)
+                self.out(f"    {v}  {MODES[v]:<10}  {spec}")
+            return
+        if a in ("clear", "none", "off", "auto"):
+            self.save_model_profile(None)
+            self.out(green("✓ ") + "Model profile cleared.")
+            return
+        resolved = MODEL_ALIASES.get(a)
+        if not resolved:
+            raise ValueError("unknown model: use 'flow40', 'flow120' or 'clear'")
+        if not self.save_model_profile(resolved):
+            self.warn(f"Cannot update {STATE_FILE}: the model profile applies to this session only.")
+        self.out(green("✓ ") + f"Model profile: {bold(MODEL_SPECS[resolved]['name'])}")
+
+    def complete_model(self, text, line, begidx, endidx):
+        """Completes model profile names."""
+        return [k for k in ("flow40", "flow120", "clear") if k.startswith(text.lower())]
+
+    @guarded
     def do_port(self, arg: str) -> None:
         """port [path] - shows the current and available ports, or opens another one.
 
@@ -2010,6 +2153,9 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     p.add_argument("--port", "-p", help="serial port (default: detected automatically)")
     p.add_argument("--id", "-a", type=int, default=None,
                    help="slave address of the unit (default: found automatically)")
+    p.add_argument("--model", "-m", default=None, type=str.lower, metavar="MODEL",
+                   choices=sorted(MODEL_ALIASES),
+                   help="unit model profile for nominal specs (flow40 or flow120)")
     p.add_argument("--baud", "-b", type=int, default=DEFAULT_BAUD,
                    help=f"baud rate (default {DEFAULT_BAUD})")
     p.add_argument("--parity", "-P", default=DEFAULT_PARITY, choices=["N", "E", "O", "n", "e", "o"],

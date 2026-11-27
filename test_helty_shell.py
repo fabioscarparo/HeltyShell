@@ -217,7 +217,7 @@ class TestReadings(ShellTestCase):
         self.assertIn("Helty Flow (Flow40 / Flow120)", out)
         self.assertIn("21.5 °C", out)
         self.assertIn("-3.0 °C", out)
-        self.assertIn("219.7 m³", out)
+        self.assertIn("21970 m³", out)
         self.assertIn("none", out)
         self.assertNotIn("Humidity", out)
         self.assertNotIn("CO2", out)
@@ -228,7 +228,7 @@ class TestReadings(ShellTestCase):
         self.unit.ir.update({
             1004: 523,
             1005: 640,
-            1006: hs.FLAG_FREE_HEATING | hs.FLAG_FREE_COOLING | hs.FLAG_AUTO_FC_BLUE,
+            1006: hs.FLAG_FREE_HEATING | hs.FLAG_FREE_COOLING | hs.FLAG_AUTO_FC,
             1015: 115,
         })
         rc, out = self.run_cmd("status")
@@ -243,18 +243,18 @@ class TestReadings(ShellTestCase):
 
     def test_alarms_separates_real_alarms_from_status_flags(self):
         """Operational flags (0x0800, 0x2000, 0x8000) are info bits, not alarms."""
-        val = 0x0400 | hs.FLAG_FREE_COOLING | hs.FLAG_AUTO_FC_BLUE
+        val = 0x0400 | hs.FLAG_FREE_COOLING | hs.FLAG_AUTO_FC
         alarms, infos = hs.decode_alarms(val)
         self.assertEqual(alarms, ["Filter alarm"])
         self.assertIn("Free-cooling active", infos)
-        self.assertIn("Automatic free-cooling (Blue PCB)", infos)
+        self.assertIn("Automatic free-cooling", infos)
         self.unit.ir[1006] = val
         rc, out = self.run_cmd("alarms")
         self.assertEqual(rc, 0, out)
         self.assertIn("0x0400", out)
         self.assertIn("Filter alarm", out)
         self.assertIn("Free-cooling active", out)
-        self.assertIn("Automatic free-cooling (Blue PCB)", out)
+        self.assertIn("Automatic free-cooling", out)
 
 
 class TestPCBAndConfig(ShellTestCase):
@@ -294,7 +294,7 @@ class TestPCBAndConfig(ShellTestCase):
         """On Blue PCB, 'info' and 'config' detect Blue and decode HR 1051/1085/1096/1101/1117."""
         blue = Flow40(pcb=hs.PCB_BLUE)
         self.addCleanup(blue.close)
-        blue.ir[1006] = hs.FLAG_NO_CO2 | hs.FLAG_AUTO_FC_BLUE  # humidity sensor fitted, CO2 absent
+        blue.ir[1006] = hs.FLAG_NO_CO2 | hs.FLAG_AUTO_FC  # humidity sensor fitted, CO2 absent
 
         def run_blue(*argv):
             out = io.StringIO()
@@ -344,6 +344,77 @@ class TestPCBAndConfig(ShellTestCase):
             sh.detect_pcb()
         self.assertEqual(sh.pcb_cache, {})
         self.assertEqual(sh.detect_pcb(), hs.PCB_GREEN)
+
+
+class TestModelProfile(ShellTestCase):
+    """Optional Flow40/Flow120 model profile (--model and 'model' command)."""
+
+    def test_model_command_persists_and_shows_specs(self):
+        """Setting 'model flow120' persists per unit and enriches 'status', 'mode' and 'info'."""
+        self.unit.hr[1000] = 2
+        rc, out = self.run_cmd("model")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("not set", out)
+        rc, out = self.run_cmd("status")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Nominal", out)
+
+        rc, out = self.run_cmd("model", "flow120")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Helty Flow120", out)
+
+        rc, out = self.run_cmd("status")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("45 m³/h, 9 W, 75%, 23.5 dB(A)", out)
+        self.assertIn("Helty Flow120", out)
+
+        rc, out = self.run_cmd("mode")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("120 m³/h", out)
+        self.assertIn("16.3 W", out)
+        self.assertIn("39 W", out)
+        self.assertIn("18.5 dB(A)", out)
+
+        rc, out = self.run_cmd("info")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Helty Flow120", out)
+        self.assertIn("intake ePM2.5 65% (F7), exhaust Coarse 60% (G1)", out)
+
+        rc, out = self.run_cmd("model")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Helty Flow120", out)
+        self.assertIn("13 m³/h", out)
+
+        rc, out = self.run_cmd("model", "clear")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_cmd("status")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Nominal", out)
+
+    def test_model_cli_override_does_not_overwrite_saved_profile(self):
+        """Passing --model overrides specs for that run without changing the saved profile."""
+        self.unit.hr[1000] = 2
+        rc, out = self.run_cmd("model", "flow120")
+        self.assertEqual(rc, 0, out)
+
+        rc, out = self.run_cmd("--model", "flow40", "status")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("17 m³/h, 6 W, 80%, 20.9 dB(A)", out)
+        self.assertIn("Helty Flow40", out)
+
+        rc, out = self.run_cmd("info")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Helty Flow120", out)
+
+    def test_invalid_model_and_completion(self):
+        """An unknown model returns code 1 and Tab completes flow40, flow120 and clear."""
+        rc, out = self.run_cmd("model", "flow99")
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown model", out)
+
+        sh = hs.HeltyShell(hs.parse_args([]))
+        self.assertEqual(sh.complete_model("f", "model f", 6, 7), ["flow40", "flow120"])
+        self.assertEqual(sh.complete_model("c", "model c", 6, 7), ["clear"])
 
 
 class TestSafeguards(ShellTestCase):
