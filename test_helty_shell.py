@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for HeltyShell against a Flow40 simulated on a pseudo-terminal (pty).
+"""Tests for HeltyShell against a Helty Flow unit simulated on a pseudo-terminal (pty).
 
 Neither the unit nor the adapter is needed: the shell talks to a simulated Modbus
-slave that answers like the Flow40 and, on request, corrupts its responses. State
-and log files go to a temporary directory, the real ones are never touched.
+slave that answers like a Helty Flow40/Flow120 (Green or Blue PCB) and, on request,
+corrupts its responses. State and log files go to a temporary directory, the real
+ones are never touched.
 
     python3 -m unittest -v test_helty_shell
 """
@@ -18,6 +19,7 @@ import struct
 import tempfile
 import threading
 import unittest
+from typing import Optional
 from unittest import mock
 
 import helty_shell as hs
@@ -26,17 +28,47 @@ hs._COLOR = False    # output without ANSI sequences, to compare it as text
 
 
 class Flow40:
-    """Simulated Modbus RTU slave that answers like a Flow40, served by a thread on a pty.
+    """Simulated Modbus RTU slave that answers like a Helty Flow unit, served by a thread on a pty.
 
+    Supports Green PCB (default), Blue PCB, or minimal register sets (pcb=None).
     Handles FC 03, 04 and 06; a register missing from hr or ir produces exception 2.
     """
 
-    def __init__(self, slave: int = 2):
-        """Creates the pty, sets the registers of a Flow40 that is off and has no alarms, starts the thread."""
+    def __init__(self, slave: int = 2, pcb: Optional[str] = hs.PCB_GREEN):
+        """Creates the pty, sets the registers of a unit that is off and has no alarms, starts the thread."""
         self.slave = slave
         self.hr = {1000: 0}
+        if pcb == hs.PCB_GREEN:
+            self.hr.update({
+                1051: 20,       # manual free-cooling timer (min)
+                1060: 0,        # ConfigStatus bitmask
+                1063: 0,        # Power LED intensity (Elite)
+                1064: 0,        # Light timer (Elite)
+                1070: 0xFF74,   # -14.0 °C Heater ON
+                1072: 30,       # +3.0 °C Heater OFF
+            })
+        elif pcb == hs.PCB_BLUE:
+            self.hr.update({
+                1051: 20,       # manual free-cooling timer (min)
+                1070: 0xFF74,   # -14.0 °C Heater ON
+                1072: 30,       # +3.0 °C Heater OFF
+                1085: 0,        # sensors active
+                1096: 0,        # panel LED on
+                1100: 0,        # filter reset command register
+                1101: 1,        # free-cooling auto
+                1117: slave,    # Modbus slave ID
+            })
         self.ir = {a: 0 for a in range(1000, 1021)}
-        self.ir.update({1000: 215, 1001: 0xFFE2, 1004: 400, 1006: 0x5000, 1012: 117, 1013: 0x1102})
+        self.ir.update({
+            1000: 215,
+            1001: 0xFFE2,
+            1004: 400,
+            1006: 0x5000,
+            1010: 2197,
+            1012: 117,
+            1013: 0x1102,
+            1020: 2197,
+        })
         self.garble = 0          # number of responses to send with a wrong CRC
         self.noise = 0           # number of responses to prefix with a stray 0x00 byte
         self.writes = []         # (register, value) of every accepted FC 06, in order
@@ -179,13 +211,139 @@ class TestReadings(ShellTestCase):
         self.assertEqual(hs.with_crc(bytes.fromhex("01030000000A"))[-2:], bytes.fromhex("C5CD"))
 
     def test_status(self):
-        """'status' identifies the unit and shows signed temperatures and no alarms."""
+        """'status' identifies the unit, shows signed temperatures, air counters and no alarms, hiding unfitted sensors."""
         rc, out = self.run_cmd("status")
         self.assertEqual(rc, 0, out)
-        self.assertIn("Helty Flow40", out)
+        self.assertIn("Helty Flow (Flow40 / Flow120)", out)
         self.assertIn("21.5 °C", out)
         self.assertIn("-3.0 °C", out)
+        self.assertIn("219.7 m³", out)
         self.assertIn("none", out)
+        self.assertNotIn("Humidity", out)
+        self.assertNotIn("CO2", out)
+        self.assertNotIn("VOC", out)
+
+    def test_status_with_sensors_and_operational_flags(self):
+        """Fitted sensors and Free-cooling/Free-heating/Auto-FC flags appear in status without triggering alarms."""
+        self.unit.ir.update({
+            1004: 523,
+            1005: 640,
+            1006: hs.FLAG_FREE_HEATING | hs.FLAG_FREE_COOLING | hs.FLAG_AUTO_FC_BLUE,
+            1015: 115,
+        })
+        rc, out = self.run_cmd("status")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("52.3 %", out)
+        self.assertIn("640 ppm", out)
+        self.assertIn("115", out)
+        self.assertIn("Free-heating, Free-cooling, Auto free-cooling", out)
+        self.assertIn("Alarms", out)
+        self.assertIn("none", out)
+        self.assertNotIn("unknown bits", out)
+
+    def test_alarms_separates_real_alarms_from_status_flags(self):
+        """Operational flags (0x0800, 0x2000, 0x8000) are info bits, not alarms."""
+        val = 0x0400 | hs.FLAG_FREE_COOLING | hs.FLAG_AUTO_FC_BLUE
+        alarms, infos = hs.decode_alarms(val)
+        self.assertEqual(alarms, ["Filter alarm"])
+        self.assertIn("Free-cooling active", infos)
+        self.assertIn("Automatic free-cooling (Blue PCB)", infos)
+        self.unit.ir[1006] = val
+        rc, out = self.run_cmd("alarms")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0x0400", out)
+        self.assertIn("Filter alarm", out)
+        self.assertIn("Free-cooling active", out)
+        self.assertIn("Automatic free-cooling (Blue PCB)", out)
+
+
+class TestPCBAndConfig(ShellTestCase):
+    """Green vs Blue PCB auto-detection, 'info' and 'config' commands."""
+
+    def test_green_pcb_info_and_config(self):
+        """On Green PCB, 'info' and 'config' detect Green and decode HR 1060, Elite and Heater registers."""
+        rc, out = self.run_cmd("info")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Green", out)
+        self.assertIn("temperature", out)
+
+        rc, out = self.run_cmd("config")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Green", out)
+        self.assertIn("Auto free-cooling   off", out)
+        self.assertIn("Manual FC timer     20 min", out)
+        self.assertIn("Sensors             active", out)
+        self.assertIn("Panel LED           on", out)
+        self.assertIn("Heater ON temp.     -14.0 °C", out)
+        self.assertIn("Heater OFF temp.    3.0 °C", out)
+        self.assertIn("Elite power LED     0 %", out)
+        self.assertIn("Elite light timer   infinite (0)", out)
+
+        self.unit.hr[1060] = hs.CFG_AUTO_FC | hs.CFG_NO_SENSORS | hs.CFG_LED_OFF
+        self.unit.hr[1063] = 75
+        self.unit.hr[1064] = 120
+        rc, out = self.run_cmd("config")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Auto free-cooling   on", out)
+        self.assertIn("Sensors             excluded", out)
+        self.assertIn("Panel LED           off", out)
+        self.assertIn("Elite power LED     75 %", out)
+        self.assertIn("Elite light timer   120 s", out)
+
+    def test_blue_pcb_info_and_config(self):
+        """On Blue PCB, 'info' and 'config' detect Blue and decode HR 1051/1085/1096/1101/1117."""
+        blue = Flow40(pcb=hs.PCB_BLUE)
+        self.addCleanup(blue.close)
+        blue.ir[1006] = hs.FLAG_NO_CO2 | hs.FLAG_AUTO_FC_BLUE  # humidity sensor fitted, CO2 absent
+
+        def run_blue(*argv):
+            out = io.StringIO()
+            with mock.patch("sys.stdin", io.StringIO("")), contextlib.redirect_stdout(out):
+                rc = hs.main(["--port", blue.path, *argv])
+            return rc, out.getvalue()
+
+        rc, out = run_blue("info")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Blue", out)
+        self.assertIn("temperature, humidity", out)
+
+        rc, out = run_blue("config")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Blue", out)
+        self.assertIn("Auto free-cooling   auto", out)
+        self.assertIn("Manual FC timer     20 min", out)
+        self.assertIn("Sensors             active", out)
+        self.assertIn("Panel LED           on", out)
+        self.assertIn("Heater ON temp.     -14.0 °C", out)
+        self.assertIn("Heater OFF temp.    3.0 °C", out)
+        self.assertIn("Modbus ID           2", out)
+        self.assertNotIn("Elite power LED", out)
+
+        blue.hr.update({1085: 1, 1096: 1, 1101: 0})
+        rc, out = run_blue("config")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Auto free-cooling   manual", out)
+        self.assertIn("Sensors             excluded", out)
+        self.assertIn("Panel LED           off", out)
+
+    def test_unknown_pcb_fallback(self):
+        """A unit exposing neither Green nor Blue config registers reports 'unknown' without failing."""
+        minimal = Flow40(pcb=None)
+        self.addCleanup(minimal.close)
+        out = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO("")), contextlib.redirect_stdout(out):
+            rc = hs.main(["--port", minimal.path, "config"])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("unknown", out.getvalue())
+
+    def test_pcb_detection_not_cached_on_comm_error(self):
+        """A corrupted reply during PCB detection is not cached as 'unknown'."""
+        sh = self.shell()
+        self.unit.garble = 1
+        with self.assertRaises(hs.ModbusError):
+            sh.detect_pcb()
+        self.assertEqual(sh.pcb_cache, {})
+        self.assertEqual(sh.detect_pcb(), hs.PCB_GREEN)
 
 
 class TestSafeguards(ShellTestCase):
@@ -218,12 +376,35 @@ class TestSafeguards(ShellTestCase):
         for argv, msg in ((("write", "5", "1"), "protected"),
                           (("write", "1001", "1"), "is not writable"),
                           (("write", "1000", "9"), "outside the allowed range"),
+                          (("--expert", "write", "1051", "-5"), "outside the allowed range"),
                           (("-r", "speed", "1"), "read-only")):
             with self.subTest(argv=argv):
                 rc, out = self.run_cmd(*argv)
                 self.assertEqual(rc, 1)
                 self.assertIn(msg, out)
         self.assertEqual(self.unit.writes, [])
+
+    def test_expert_signed_heater_write(self):
+        """In --expert mode, negative signed values work for Heater ON/OFF registers (HR 1070/1072)."""
+        rc, out = self.run_cmd("--expert", "write", "1070", "-120", stdin="1070\n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("-14.0 °C", out)
+        self.assertIn("-12.0 °C", out)
+        self.assertEqual(self.unit.writes, [(1070, 0xFF88)])
+
+    def test_missing_pid_requires_ignore_pid(self):
+        """A slave that does not expose IR 1013 blocks writes by default, but allows them with --ignore-pid."""
+        del self.unit.ir[1013]
+        sh = self.shell()
+        out = self.onecmd(sh, "speed 1")
+        sh.close_port()
+        self.assertFalse(sh.last_ok)
+        self.assertIn("Write blocked", out)
+        self.assertEqual(self.unit.writes, [])
+
+        rc, out = self.run_cmd("--ignore-pid", "speed", "1")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.unit.writes, [(1000, 1)])
 
 
 class TestNoise(ShellTestCase):
@@ -303,7 +484,7 @@ class TestCtrlC(ShellTestCase):
         out = self.interactive([KeyboardInterrupt, "temp", "exit"])
         self.assertIn("To quit type 'exit'", out)
         self.assertIn("21.5 °C", out)
-        self.assertEqual(out.count("HeltyShell - Helty Flow40 control"), 1)
+        self.assertEqual(out.count("HeltyShell - Helty Flow control"), 1)
 
     def test_during_a_command_returns_to_prompt(self):
         """Ctrl+C during a command interrupts it and returns to the prompt."""
@@ -355,6 +536,25 @@ class TestMonitor(ShellTestCase):
             out = self.onecmd(sh, "monitor 1")
         self.assertIn("alarms n/a", out)
         self.assertNotIn("no alarms", out)
+
+    def test_monitor_shows_fitted_sensors_and_active_flags(self):
+        """When humidity/CO2 sensors are fitted and free-cooling is active, monitor displays them cleanly."""
+        self.unit.ir.update({1004: 512, 1005: 700, 1006: hs.FLAG_FREE_COOLING})
+        sh = self.shell()
+        real, calls = sh.snapshot, []
+
+        def one_round():
+            if calls:
+                raise KeyboardInterrupt
+            calls.append(True)
+            return real()
+
+        with mock.patch.object(sh, "snapshot", side_effect=one_round):
+            out = self.onecmd(sh, "monitor 1")
+        self.assertIn("rh 51.2 %", out)
+        self.assertIn("co2  700 ppm", out)
+        self.assertIn("[Free-cooling]", out)
+        self.assertIn("no alarms", out)
 
 
 class TestRememberedPort(ShellTestCase):

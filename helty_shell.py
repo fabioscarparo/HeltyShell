@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""HeltyShell - interactive shell for a Helty Flow40 ventilation unit over Modbus RTU.
+"""HeltyShell - interactive shell for a Helty Flow ventilation unit over Modbus RTU.
+
+Supports Helty Flow units (tested on Flow40 and Flow120) with either Green or
+Blue electronics (PCB), detected automatically via Modbus.
 
 Protocol: Helty Device Remote Protocol (HDRP) and Helty Device Application
 Protocol (HDAP) over RS-485, 19200 baud 8N1. Modbus functions used: 03 (read
@@ -61,12 +64,38 @@ FRAME_GAP = 0.02               # s of minimum silence between two frames (3.5 ch
 SCAN_TIMEOUT = 0.15            # s to wait for each address during a scan
 
 HR_STATUS = 1000               # machine state holding register (values in MODES)
+HR_FC_TIMER = 1051             # manual free-cooling timer, minutes (0-9999, default 20)
+HR_CONFIG = 1060               # ConfigStatus bitmask (Green PCB only)
+HR_POWER_LED = 1063            # Power LED intensity, % (Green PCB, Elite models only)
+HR_LIGHT_TIMER = 1064          # Light timer, seconds, 0=infinite (Green PCB, Elite models only)
+HR_HEATER_ON = 1070            # Heater ON threshold, signed tenths of °C (-200..100)
+HR_HEATER_OFF = 1072           # Heater OFF threshold, signed tenths of °C (-400..400)
+HR_NO_SENSORS = 1085           # exclude sensors: 0=active, 1=excluded (Blue PCB only)
+HR_LED_OFF = 1096              # panel LED: 0=on, 1=off (Blue PCB only)
+HR_FILTER_RESET = 1100         # write 0x4550 to reset partial filter counter (Blue PCB only)
+HR_AUTO_FC = 1101              # free-cooling mode: 0=manual, 1=auto (Blue PCB only)
+HR_MODBUS_ID = 1117            # Modbus slave address, 1-254, default 2 (Blue PCB only)
+
+# Bits of HR_CONFIG (HR 1060, Green PCB)
+CFG_AUTO_FC = 0x0001           # automatic free-cooling enabled
+CFG_NO_SENSORS = 0x0002        # sensors excluded
+CFG_LED_OFF = 0x0004           # panel LED off
+
+# Holding registers whose values are signed 16-bit integers (two's complement)
+SIGNED_HR = {HR_HEATER_ON, HR_HEATER_OFF}
+
 IR_FIRST = 1000                # first application input register
 IR_T_AMB = 1000                # indoor temperature, signed tenths of °C
 IR_T_EXT = 1001                # outdoor temperature, signed tenths of °C
-IR_ALARMS = 1006               # alarm bitmask (bits in ALARM_BITS)
+IR_HUMIDITY = 1004             # relative humidity, tenths of % (valid when humidity sensor is fitted)
+IR_CO2 = 1005                  # CO2eq / CO2, ppm (valid when CO2 sensor is fitted)
+IR_ALARMS = 1006               # alarm and status bitmask (bits in ALARM_BITS)
+IR_FILTER_MC = 1010            # partial filter air counter, tenths of m³
 IR_FW = 1012                   # firmware version
 IR_PID = 1013                  # product ID of the device
+IR_VOC = 1015                  # VOC / IAQ, ppb or VOC index (valid when CO2/VOC sensor is fitted)
+IR_TOTAL_MC = 1020             # total air counter, tenths of m³
+IR_LAST = 1020                 # last application input register read by snapshot()
 
 # Values of HR_STATUS
 MODES: Dict[int, str] = {
@@ -89,30 +118,52 @@ MODE_ALIASES: Dict[str, int] = {
     "freecooling": 7, "free": 7, "fc": 7,
 }
 
-# The Flow40 has no humidity, CO2 or VOC sensors: IR 1006 always has the
-# "humidity sensor missing" and "CO2 sensor missing" bits set (0x5000) and IR 1015
-# (VOC) reads 0. These bits are not alarms; 'status' reports it if they clear.
-EXPECTED_FLAGS = 0x1000 | 0x4000
+# Informational and operational status bits in IR 1006
+FLAG_FREE_HEATING = 0x0800     # free-heating currently running
+FLAG_NO_HUMIDITY = 0x1000      # humidity sensor not fitted (IR 1004 holds a fallback value, e.g. 400)
+FLAG_FREE_COOLING = 0x2000     # free-cooling currently running
+FLAG_NO_CO2 = 0x4000           # CO2/VOC sensor not fitted (IR 1005 and IR 1015 read 0)
+FLAG_AUTO_FC_BLUE = 0x8000     # automatic free-cooling enabled (Blue PCB only)
 
-# Bits of IR 1006: (mask, description, True = alarm / False = information only)
+# Operational status bits shown in 'status' when active (not alarms)
+STATUS_FLAGS: List[Tuple[int, str]] = [
+    (FLAG_FREE_HEATING, "Free-heating"),
+    (FLAG_FREE_COOLING, "Free-cooling"),
+    (FLAG_AUTO_FC_BLUE, "Auto free-cooling"),
+]
+
+# Bits of IR 1006: (mask, description, True = alarm / False = status or information)
+# Note: Helty's register table lists "High Humidity" for both 0x0040 and 0x0080, while
+# earlier notes called 0x0080 low humidity; both are treated as humidity alarms.
 ALARM_BITS: List[Tuple[int, str, bool]] = [
     (0x0001, "Internal sensor fault", True),
     (0x0002, "External sensor fault", True),
     (0x0004, "Internal fan fault", True),
     (0x0008, "External fan fault", True),
     (0x0010, "EEPROM error", True),
-    (0x0020, "Frost alarm", True),
-    (0x0040, "High humidity (requires humidity sensor)", True),
-    (0x0080, "Low humidity (requires humidity sensor)", True),
-    (0x0100, "Temperature delta", True),
-    (0x0200, "CO2 alarm (requires CO2 sensor)", True),
+    (0x0020, "Frost alarm (ICE / indoor temp.)", True),
+    (0x0040, "High humidity", True),
+    (0x0080, "High/low humidity", True),
+    (0x0100, "Temperature delta / low temperature", True),
+    (0x0200, "CO2/VOC alarm", True),
     (0x0400, "Filter alarm", True),
-    (0x1000, "Humidity sensor missing (expected on the Flow40)", False),
-    (0x4000, "CO2 sensor missing (expected on the Flow40)", False),
+    (0x0800, "Free-heating active", False),
+    (0x1000, "Humidity sensor not fitted", False),
+    (0x2000, "Free-cooling active", False),
+    (0x4000, "CO2/VOC sensor not fitted", False),
+    (0x8000, "Automatic free-cooling (Blue PCB)", False),
 ]
 
 # Faults for which starting the unit requires an explicit confirmation
 FAULT_MASK = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020
+
+# PCB revisions (Helty calls them "Elettronica Verde" and "Elettronica Blu")
+PCB_GREEN = "green"
+PCB_BLUE = "blue"
+PCB_NAMES: Dict[str, str] = {
+    PCB_GREEN: "Green",
+    PCB_BLUE: "Blue",
+}
 
 # Descriptions shown by 'dump' and 'read'; entries with "unknown" or "?" are guesses
 IR_LABELS: Dict[int, str] = {
@@ -122,22 +173,33 @@ IR_LABELS: Dict[int, str] = {
     3: "FW revision",
     1000: "Indoor temperature (×0.1 °C)",
     1001: "Outdoor temperature (×0.1 °C)",
-    1004: "unknown (400: maybe CO2 minimum)",
-    1005: "CO2 (ppm) - no sensor on the Flow40",
-    1006: "Alarms (bitmask)",
-    1010: "unknown (maybe an hour counter)",
+    1004: "Relative humidity (×0.1 %)",
+    1005: "CO2eq / CO2 (ppm)",
+    1006: "Alarms and status flags (bitmask)",
+    1010: "Filter partial air counter (×0.1 m³)",
     1011: "temperature? (×0.1 °C)",
     1012: "Firmware version",
     1013: "PID",
     1014: "unknown",
-    1015: "VOC (ppm) - no sensor on the Flow40",
-    1020: "unknown (same as 1010)",
+    1015: "VOC / IAQ (ppb or VOC index)",
+    1020: "Total air counter (×0.1 m³)",
 }
 
 HR_LABELS: Dict[int, str] = {
     0: "Password (protected)",
     1: "Password confirmation (protected)",
-    1000: "Machine state",
+    1000: "Machine state (0-7)",
+    1051: "Manual free-cooling timer (min, 0-9999; default 20)",
+    1060: "ConfigStatus bitmask: 0x01 AutoFC, 0x02 NoSensors, 0x04 LedOff (Green PCB)",
+    1063: "Power LED intensity (%, 0-100; Green PCB, Elite only)",
+    1064: "Light timer (s, 0-999, 0=infinite; Green PCB, Elite only)",
+    1070: "Heater ON temperature (signed ×0.1 °C, -200..100)",
+    1072: "Heater OFF temperature (signed ×0.1 °C, -400..400)",
+    1085: "Exclude sensors: 0=active, 1=excluded (Blue PCB)",
+    1096: "Panel LED: 0=on, 1=off (Blue PCB)",
+    1100: "Reset filter counter: write 0x4550 (Blue PCB)",
+    1101: "Free-cooling mode: 0=manual, 1=auto (Blue PCB)",
+    1117: "Modbus slave ID: 1-254, default 2 (Blue PCB)",
 }
 for _a in range(2, 16):
     HR_LABELS[_a] = "non-volatile data (protected)"
@@ -165,7 +227,9 @@ PORT_PATTERNS = [
 # Safeguards and persistent state
 # -----------------------------------------------------------------------------
 
-KNOWN_PIDS: Dict[int, str] = {0x1102: "Helty Flow40"}   # PIDs that writes are allowed to
+KNOWN_PIDS: Dict[int, str] = {
+    0x1102: "Helty Flow (Flow40 / Flow120)",
+}   # PIDs that writes are allowed to
 PROTECTED_HR = range(0, 16)          # password and non-volatile data: never written
 WRITE_RULES: Dict[int, Tuple[int, int]] = {HR_STATUS: (0, 7)}   # register -> (min, max) without --expert
 WRITE_COOLDOWN = 3.0                 # s minimum between two writes, also across separate runs
@@ -263,6 +327,28 @@ def fmt_temp(raw: int) -> str:
     return f"{signed16(raw) / 10:.1f} °C"
 
 
+def fmt_humidity(raw: int) -> str:
+    """Formats a relative humidity register (tenths of %), for example "45.0 %"."""
+    return f"{raw / 10:.1f} %"
+
+
+def fmt_mc(raw: int) -> str:
+    """Formats an air volume counter (tenths of m³), for example "219.7 m³"."""
+    return f"{raw / 10:.1f} m³"
+
+
+def describe_sensors(alarms: Optional[int]) -> str:
+    """Summarises the fitted sensors from the missing-sensor bits of IR 1006."""
+    if alarms is None:
+        return "n/a"
+    fitted = ["temperature"]
+    if not (alarms & FLAG_NO_HUMIDITY):
+        fitted.append("humidity")
+    if not (alarms & FLAG_NO_CO2):
+        fitted.append("CO2/VOC")
+    return ", ".join(fitted)
+
+
 def fmt_s(v: float) -> str:
     """Formats a duration in seconds, for example "0.5 s"."""
     return f"{v:g} s"
@@ -292,7 +378,7 @@ def decode_alarms(v: int) -> Tuple[List[str], List[str]]:
 
 
 def decode_pid(v: int) -> str:
-    """Describes a PID, for example "0x1102 - Helty Flow40 (project 2, 2017)".
+    """Describes a PID, for example "0x1102 - Helty Flow (Flow40 / Flow120) (project 2, 2017)".
 
     The high byte is read as a two-digit year, the low byte as the project number.
     """
@@ -712,7 +798,7 @@ class HeltyShell(cmd.Cmd):
     # content of 'help' without arguments: (section, [(syntax, description)])
     HELP_SUMMARY = [
         ("Control", [
-            ("status", "mode, temperatures and alarms"),
+            ("status", "mode, temperatures, sensors, air counters and alarms"),
             ("off", "turns the unit off"),
             ("speed <1-4>", "sets the fan speed"),
             ("hyper | night | freecooling", "starts a preset"),
@@ -721,8 +807,9 @@ class HeltyShell(cmd.Cmd):
         ]),
         ("Readings", [
             ("temp", "indoor and outdoor temperature"),
-            ("alarms", "alarm register bit by bit"),
-            ("info", "connection, firmware and model"),
+            ("alarms", "alarm and status register bit by bit"),
+            ("info", "connection, firmware, model, PCB and sensors"),
+            ("config", "unit configuration (Green / Blue PCB)"),
             ("dump [ir|hr] [from] [to]", "lists registers (default IR 1000-1020)"),
             ("read <ir|hr> <address> [count]", "reads raw registers"),
             ("write <address> <value>", "writes a holding register (see 'safety')"),
@@ -759,6 +846,7 @@ class HeltyShell(cmd.Cmd):
         self.port: Optional[SerialPort] = None
         self.client: Optional[ModbusClient] = None
         self.verified: Dict[Tuple[str, int], Optional[int]] = {}   # (port, slave) -> PID; None = not exposed
+        self.pcb_cache: Dict[Tuple[str, int], Optional[str]] = {}  # (port, slave) -> PCB_GREEN / PCB_BLUE / None
         self.last_write = 0.0      # time.time() of the last write in this session
         self.last_ok = True        # outcome of the last command (see guarded)
         self.started = False       # preloop already ran: cmdloop restarts after each Ctrl+C
@@ -1012,13 +1100,13 @@ class HeltyShell(cmd.Cmd):
             self.warn("Devices respond, but none is a known unit.")
         return False
 
-    def verify_identity(self) -> int:
+    def verify_identity(self) -> Optional[int]:
         """Before a write, checks that the current slave is a known unit and returns its PID.
 
         The PID is read once per (port, slave), then taken from the cache. Raises
         ModbusTimeout if the slave does not respond, WriteRefused if the PID is
-        unreadable, not exposed or not in KNOWN_PIDS (the last case is allowed with
-        --ignore-pid).
+        unreadable, not exposed or not in KNOWN_PIDS (missing or unknown PIDs are
+        allowed only with --ignore-pid).
         """
         key = (self.port_path or "", self.slave)
         if key not in self.verified:
@@ -1031,12 +1119,46 @@ class HeltyShell(cmd.Cmd):
             self.verified[key] = pid
         pid = self.verified[key]
         if pid is None:
-            raise WriteRefused(f"slave {self.slave} does not expose the PID (IR 1013): "
-                               "it is not a Helty unit.")
+            if not self.ignore_pid:
+                raise WriteRefused(f"slave {self.slave} does not expose the PID (IR 1013). "
+                                   "If you are sure about the device, start with --ignore-pid.")
+            return None
         if pid not in KNOWN_PIDS and not self.ignore_pid:
-            raise WriteRefused(f"unknown PID 0x{pid:04X} (expected 0x1102, Flow40). "
+            expected = ", ".join(f"0x{p:04X} ({name})" for p, name in KNOWN_PIDS.items())
+            raise WriteRefused(f"unknown PID 0x{pid:04X} (expected {expected}). "
                                "If you are sure about the device, start with --ignore-pid.")
         return pid
+
+    def read_optional_hr(self, address: int) -> Optional[int]:
+        """Reads one holding register; returns None if the unit replies with a Modbus exception."""
+        try:
+            return self.need_client().read_registers("hr", address, 1)[0]
+        except ModbusException:
+            return None
+
+    def detect_pcb(self, use_cache: bool = True) -> Optional[str]:
+        """Detects whether the unit uses Green or Blue electronics (PCB).
+
+        Probes Green-only HR 1060 and Blue-only HR 1101 (falling back to HR 1085
+        and HR 1096). Returns PCB_GREEN, PCB_BLUE, or None when neither or both
+        respond. The result is cached per (port, slave) only on clean replies.
+        """
+        key = (self.port_path or "", self.slave)
+        if use_cache and key in self.pcb_cache:
+            return self.pcb_cache[key]
+        has_green = self.read_optional_hr(HR_CONFIG) is not None
+        has_blue = self.read_optional_hr(HR_AUTO_FC) is not None
+        if not has_green and not has_blue:
+            has_blue = (self.read_optional_hr(HR_NO_SENSORS) is not None
+                        or self.read_optional_hr(HR_LED_OFF) is not None)
+        if has_green and not has_blue:
+            pcb: Optional[str] = PCB_GREEN
+        elif has_blue and not has_green:
+            pcb = PCB_BLUE
+        else:
+            pcb = None
+        self.pcb_cache[key] = pcb
+        return pcb
 
     # -- protected write -----------------------------------------------------
     def log_write(self, address: int, before: Optional[int], requested: int,
@@ -1075,19 +1197,25 @@ class HeltyShell(cmd.Cmd):
         if rule is None and not self.expert:
             raise WriteRefused(f"HR {address} is not writable: only HR 1000 (machine state) "
                                "is allowed. Start with --expert for other registers.")
-        lo, hi = rule if rule else (0, 0xFFFF)
+        if rule is not None:
+            lo, hi = rule
+        elif address in SIGNED_HR:
+            lo, hi = -0x8000, 0xFFFF
+        else:
+            lo, hi = 0, 0xFFFF
         if not lo <= value <= hi:
             raise WriteRefused(f"value {value} is outside the allowed range for HR {address} "
                                f"({lo}-{hi}).")
+        raw_value = value & 0xFFFF if value < 0 else value
         c = self.need_client()
         # 4. identity of the unit
         self.verify_identity()
         # 5. current value: if it matches, nothing is sent
         current = c.read_registers("hr", address, 1)[0]
-        if current == value:
+        if current == raw_value:
             return current, False
         # 6. minimum interval between writes; turning the unit off is always allowed
-        is_shutdown = address == HR_STATUS and value == 0
+        is_shutdown = address == HR_STATUS and raw_value == 0
         state = load_state()
         last = state.get("last_write", 0)
         if not isinstance(last, (int, float)):
@@ -1099,8 +1227,15 @@ class HeltyShell(cmd.Cmd):
                                f"{fmt_s(round(WRITE_COOLDOWN - elapsed, 1))}.")
         # 7. typed confirmation for registers outside WRITE_RULES (expert mode only)
         if rule is None:
-            self.warn(f"EXPERT MODE: HR {address} from {current} to {value}. "
-                      "An unknown register can change the unit's configuration.")
+            desc = HR_LABELS.get(address)
+            reg_txt = f"HR {address} ({desc})" if desc else f"HR {address}"
+            if address in SIGNED_HR:
+                cur_txt = f"{current} ({fmt_temp(current)})"
+                new_txt = f"{raw_value} ({fmt_temp(raw_value)})"
+            else:
+                cur_txt, new_txt = str(current), str(raw_value)
+            self.warn(f"EXPERT MODE: {reg_txt} from {cur_txt} to {new_txt}. "
+                      "Writing configuration registers can alter the unit's behaviour.")
             if ask(f"To confirm, type the register number ({address}): ") != str(address):
                 raise Cancelled("Write cancelled.")
         # 8. free bus: blocks if it hears traffic (best effort, not guaranteed)
@@ -1119,7 +1254,7 @@ class HeltyShell(cmd.Cmd):
                 self.warn(f"Cannot update {STATE_FILE}: the minimum interval between "
                           "writes applies to this session only.")
             try:
-                c.write_register(address, value)
+                c.write_register(address, raw_value)
             except ModbusTimeout:
                 # without an echo there is no telling whether the unit applied the value:
                 # it is read back and logged, and the write is not repeated
@@ -1128,21 +1263,22 @@ class HeltyShell(cmd.Cmd):
                     back: Optional[int] = c.read_registers("hr", address, 1)[0]
                 except ModbusError:
                     back = None
-                self.log_write(address, current, value, back, "unconfirmed")
+                self.log_write(address, current, raw_value, back, "unconfirmed")
                 back_txt = "unreadable" if back is None else str(back)
                 raise ModbusError(f"the unit did not acknowledge the write and the shell will NOT "
                                   f"repeat it. Current value of HR {address}: {back_txt}.")
             except ModbusError as e:
-                self.log_write(address, current, value, None, f"error: {e}")
+                self.log_write(address, current, raw_value, None, f"error: {e}")
                 raise
             # 10. read-back and log
             time.sleep(0.05)
             try:
                 back = c.read_registers("hr", address, 1)[0]
             except ModbusError:
-                self.log_write(address, current, value, None, "written, read-back failed")
+                self.log_write(address, current, raw_value, None, "written, read-back failed")
                 raise
-            self.log_write(address, current, value, back, "ok" if back == value else "different value")
+            self.log_write(address, current, raw_value, back,
+                           "ok" if back == raw_value else "different value")
             return back, True
 
     def confirm_faults_before_start(self) -> bool:
@@ -1204,9 +1340,9 @@ class HeltyShell(cmd.Cmd):
             self.warn(f"! Sent {mode_name(value)}, the unit reports {mode_name(back)}")
 
     def snapshot(self) -> Tuple[int, List[Optional[int]]]:
-        """Reads HR_STATUS and the input registers from IR_FIRST to IR_ALARMS. Returns (mode, registers or None)."""
+        """Reads HR_STATUS and the input registers from IR_FIRST to IR_LAST. Returns (mode, registers or None)."""
         mode = self.read_mode()
-        regs = self.read_ir_block(IR_FIRST, IR_ALARMS - IR_FIRST + 1)
+        regs = self.read_ir_block(IR_FIRST, IR_LAST - IR_FIRST + 1)
         return mode, regs
 
     # -- shell loop ----------------------------------------------------------
@@ -1232,7 +1368,7 @@ class HeltyShell(cmd.Cmd):
             return
         self.started = True
         _setup_readline()
-        self.out(bold("HeltyShell") + " - Helty Flow40 control over Modbus RTU")
+        self.out(bold("HeltyShell") + " - Helty Flow control over Modbus RTU")
         if self.open_port(quiet=False) and self.port:
             self.out(f"Port: {self.port.describe()}")
             try:
@@ -1293,23 +1429,43 @@ class HeltyShell(cmd.Cmd):
     # -- control -------------------------------------------------------------
     @guarded
     def do_status(self, arg: str) -> None:
-        """status - mode, temperatures and alarms of the unit.
+        """status - mode, temperatures, fitted sensors, air counters and alarms.
 
-        Reads HR 1000 and IR 1000-1006. The "sensor missing" bits, expected on the
-        Flow40, are not listed as alarms; a warning is shown if they clear.
+        Reads HR 1000 and IR 1000-1020. Humidity, CO2 and VOC are shown when the
+        missing-sensor flags in IR 1006 indicate that those sensors are fitted.
         """
         mode, regs = self.snapshot()
-        t_amb, t_ext, alarms = regs[0], regs[1], regs[IR_ALARMS - IR_FIRST]
+        t_amb = regs[IR_T_AMB - IR_FIRST]
+        t_ext = regs[IR_T_EXT - IR_FIRST]
+        humidity = regs[IR_HUMIDITY - IR_FIRST]
+        co2 = regs[IR_CO2 - IR_FIRST]
+        alarms = regs[IR_ALARMS - IR_FIRST]
+        filter_mc = regs[IR_FILTER_MC - IR_FIRST]
+        voc = regs[IR_VOC - IR_FIRST]
+        total_mc = regs[IR_TOTAL_MC - IR_FIRST]
         self.row("Mode", bold(f"{mode_name(mode)}") + dim(f"  ({mode})"))
         self.row("Indoor temp.", fmt_temp(t_amb) if t_amb is not None else "n/a")
         self.row("Outdoor temp.", fmt_temp(t_ext) if t_ext is not None else "n/a")
+        if alarms is not None:
+            if not (alarms & FLAG_NO_HUMIDITY) and humidity is not None:
+                self.row("Humidity", fmt_humidity(humidity))
+            if not (alarms & FLAG_NO_CO2):
+                if co2 is not None:
+                    self.row("CO2", f"{co2} ppm")
+                if voc is not None:
+                    self.row("VOC / IAQ", f"{voc}" + dim("  (ppb / VOC index)"))
+            active_flags = [name for bit, name in STATUS_FLAGS if alarms & bit]
+            if active_flags:
+                self.row("Active", green(", ".join(active_flags)))
+        if filter_mc is not None:
+            self.row("Filter air", fmt_mc(filter_mc))
+        if total_mc is not None:
+            self.row("Total air", fmt_mc(total_mc))
         if alarms is None:
             self.row("Alarms", "n/a")
         else:
             active, _ = decode_alarms(alarms)
             self.row("Alarms", red(", ".join(active)) if active else green("none"))
-            if alarms & EXPECTED_FLAGS != EXPECTED_FLAGS:
-                self.row("", yellow(f"IR 1006 = 0x{alarms:04X}: 'sensor missing' flags differ from usual"))
 
     @guarded
     def do_off(self, arg: str) -> None:
@@ -1382,19 +1538,32 @@ class HeltyShell(cmd.Cmd):
                 stamp = datetime.now().strftime("%H:%M:%S")
                 try:
                     mode, regs = self.snapshot()
-                    t_amb, t_ext, alarms = regs[0], regs[1], regs[IR_ALARMS - IR_FIRST]
+                    t_amb = regs[IR_T_AMB - IR_FIRST]
+                    t_ext = regs[IR_T_EXT - IR_FIRST]
+                    humidity = regs[IR_HUMIDITY - IR_FIRST]
+                    co2 = regs[IR_CO2 - IR_FIRST]
+                    alarms = regs[IR_ALARMS - IR_FIRST]
                     mode_txt = f"{mode_name(mode):<13}"
                     if last_mode is not None and mode != last_mode:
                         mode_txt = yellow(mode_txt)
                     last_mode = mode
                     amb = fmt_temp(t_amb) if t_amb is not None else "n/a"
                     ext = fmt_temp(t_ext) if t_ext is not None else "n/a"
+                    extras: List[str] = []
                     if alarms is None:
                         al = yellow("alarms n/a")
                     else:
+                        if not (alarms & FLAG_NO_HUMIDITY) and humidity is not None:
+                            extras.append(f"rh {fmt_humidity(humidity):>6}")
+                        if not (alarms & FLAG_NO_CO2) and co2 is not None:
+                            extras.append(f"co2 {co2:>4} ppm")
+                        active_flags = [name for bit, name in STATUS_FLAGS if alarms & bit]
+                        if active_flags:
+                            extras.append(dim(f"[{', '.join(active_flags)}]"))
                         active, _ = decode_alarms(alarms)
                         al = red(", ".join(active)) if active else dim("no alarms")
-                    self.out(f"{dim(stamp)}  {mode_txt}  in {amb:>8}  out {ext:>8}  {al}")
+                    extra_txt = ("  " + "  ".join(extras)) if extras else ""
+                    self.out(f"{dim(stamp)}  {mode_txt}  in {amb:>8}  out {ext:>8}{extra_txt}  {al}")
                 except ModbusError as e:
                     # a read error is printed and the monitor keeps going
                     self.out(f"{dim(stamp)}  {red(str(e))}")
@@ -1413,27 +1582,108 @@ class HeltyShell(cmd.Cmd):
 
     @guarded
     def do_alarms(self, arg: str) -> None:
-        """alarms - alarm register (IR 1006) bit by bit."""
+        """alarms - alarm and status register (IR 1006) bit by bit."""
         v = self.need_client().read_registers("ir", IR_ALARMS, 1)[0]
         self.out(f"  IR 1006 = {v} (0x{v:04X})")
+        status_mask = FLAG_FREE_HEATING | FLAG_FREE_COOLING | FLAG_AUTO_FC_BLUE
         for bit, name, real in ALARM_BITS:
             on = bool(v & bit)
             if on:
-                mark = red("●") if real else dim("●")
+                if real:
+                    mark = red("●")
+                    text = name
+                elif bit & status_mask:
+                    mark = green("●")
+                    text = name
+                else:
+                    mark = dim("●")
+                    text = dim(name)
             else:
                 mark = dim("○")
-            text = name if on and real else dim(name)
+                text = dim(name)
             self.out(f"  {mark} 0x{bit:04X}  {text}")
 
     @guarded
     def do_info(self, arg: str) -> None:
-        """info - connection settings, firmware (IR 1012) and model (PID, IR 1013)."""
+        """info - connection settings, firmware (IR 1012), model (IR 1013), PCB and fitted sensors."""
         self.row("Port", self.port.describe() if self.port else (self.port_path or "not open"))
         self.row("Slave", str(self.slave))
         self.row("Timeout", fmt_s(self.timeout))
         fw, pid = self.read_ir_block(IR_FW, 2)
         self.row("Firmware", str(fw) if fw is not None else "n/a")
         self.row("PID", decode_pid(pid) if pid is not None else "n/a")
+        try:
+            pcb = self.detect_pcb()
+            pcb_txt = PCB_NAMES[pcb] if pcb in PCB_NAMES else "unknown"
+        except ModbusError:
+            pcb_txt = "n/a"
+        self.row("PCB", pcb_txt)
+        try:
+            alarms = self.read_ir_block(IR_ALARMS, 1)[0]
+        except ModbusError:
+            alarms = None
+        self.row("Sensors", describe_sensors(alarms))
+
+    @guarded
+    def do_config(self, arg: str) -> None:
+        """config - unit configuration registers (auto-detects Green / Blue PCB).
+
+        Reads only. Shows free-cooling mode, manual free-cooling timer, sensor
+        status, panel LED, heater thresholds, and PCB-specific registers (Elite LED
+        on Green PCB, Modbus ID on Blue PCB).
+        """
+        pcb = self.detect_pcb()
+        self.row("PCB", PCB_NAMES[pcb] if pcb in PCB_NAMES else "unknown")
+        if pcb == PCB_GREEN:
+            cfg = self.read_optional_hr(HR_CONFIG)
+            if cfg is not None:
+                self.row("Auto free-cooling", "on" if cfg & CFG_AUTO_FC else "off")
+                self.row("Sensors", "excluded" if cfg & CFG_NO_SENSORS else "active")
+                self.row("Panel LED", "off" if cfg & CFG_LED_OFF else "on")
+                extra = cfg & ~(CFG_AUTO_FC | CFG_NO_SENSORS | CFG_LED_OFF)
+                if extra:
+                    self.row("ConfigStatus", f"0x{cfg:04X} (extra bits 0x{extra:04X})")
+            fc_timer = self.read_optional_hr(HR_FC_TIMER)
+            if fc_timer is not None:
+                self.row("Manual FC timer", f"{fc_timer} min")
+        elif pcb == PCB_BLUE:
+            auto_fc = self.read_optional_hr(HR_AUTO_FC)
+            if auto_fc is not None:
+                fc_txt = {0: "manual", 1: "auto"}.get(auto_fc, f"unknown ({auto_fc})")
+                self.row("Auto free-cooling", fc_txt)
+            fc_timer = self.read_optional_hr(HR_FC_TIMER)
+            if fc_timer is not None:
+                self.row("Manual FC timer", f"{fc_timer} min")
+            no_sens = self.read_optional_hr(HR_NO_SENSORS)
+            if no_sens is not None:
+                s_txt = {0: "active", 1: "excluded"}.get(no_sens, f"unknown ({no_sens})")
+                self.row("Sensors", s_txt)
+            led_off = self.read_optional_hr(HR_LED_OFF)
+            if led_off is not None:
+                l_txt = {0: "on", 1: "off"}.get(led_off, f"unknown ({led_off})")
+                self.row("Panel LED", l_txt)
+        else:
+            fc_timer = self.read_optional_hr(HR_FC_TIMER)
+            if fc_timer is not None:
+                self.row("Manual FC timer", f"{fc_timer} min")
+            self.hint("  Neither Green (HR 1060) nor Blue (HR 1085/1096/1101) configuration registers responded.")
+        h_on = self.read_optional_hr(HR_HEATER_ON)
+        h_off = self.read_optional_hr(HR_HEATER_OFF)
+        if h_on is not None:
+            self.row("Heater ON temp.", fmt_temp(h_on))
+        if h_off is not None:
+            self.row("Heater OFF temp.", fmt_temp(h_off))
+        if pcb == PCB_GREEN:
+            p_led = self.read_optional_hr(HR_POWER_LED)
+            l_timer = self.read_optional_hr(HR_LIGHT_TIMER)
+            if p_led is not None:
+                self.row("Elite power LED", f"{p_led} %")
+            if l_timer is not None:
+                self.row("Elite light timer", "infinite (0)" if l_timer == 0 else f"{l_timer} s")
+        elif pcb == PCB_BLUE:
+            mb_id = self.read_optional_hr(HR_MODBUS_ID)
+            if mb_id is not None:
+                self.row("Modbus ID", str(mb_id))
 
     @guarded
     def do_dump(self, arg: str) -> None:
@@ -1499,21 +1749,27 @@ class HeltyShell(cmd.Cmd):
             self.set_mode(value) if value in MODES else self.safe_write(address, value)
             return
         back, written = self.safe_write(address, value)
+        raw = value & 0xFFFF if address in SIGNED_HR and value < 0 else value
         if not written:
-            self.out(green("✓ ") + f"HR {address} is already {value}: nothing written.")
+            val_txt = f"{raw} ({fmt_temp(raw)})" if address in SIGNED_HR else str(raw)
+            self.out(green("✓ ") + f"HR {address} is already {val_txt}: nothing written.")
             return
-        mark = green("✓") if back == value else yellow("!")
-        self.out(f"{mark} HR {address} = {back}" + ("" if back == value else f" (sent {value})"))
+        mark = green("✓") if back == raw else yellow("!")
+        back_txt = f"{back} ({fmt_temp(back)})" if address in SIGNED_HR and back is not None else str(back)
+        sent_txt = f"{raw} ({fmt_temp(raw)})" if address in SIGNED_HR else str(raw)
+        self.out(f"{mark} HR {address} = {back_txt}" + ("" if back == raw else f" (sent {sent_txt})"))
 
     # -- unit and bus --------------------------------------------------------
     @guarded
     def do_identify(self, arg: str) -> None:
         """identify - finds the unit (remembered address, then the whole bus) and checks its model.
 
-        Clears the cache of verified PIDs and is not limited to an address set with --id or 'id'.
+        Clears the cache of verified PIDs and detected PCBs, and is not limited to an
+        address set with --id or 'id'.
         """
         self.id_explicit = False
         self.verified.clear()
+        self.pcb_cache.clear()
         if not self.identify():
             raise ModbusError("unit not identified")
 
@@ -1571,6 +1827,7 @@ class HeltyShell(cmd.Cmd):
             return
         self.port_path = arg.strip()
         self.verified.clear()
+        self.pcb_cache.clear()
         if self.open_port() and self.port:
             self.out(green("✓ ") + f"Port open: {self.port.describe()}")
             self.identify()
@@ -1624,12 +1881,21 @@ class HeltyShell(cmd.Cmd):
     # -- safety --------------------------------------------------------------
     def do_safety(self, arg: str) -> None:
         """safety - summary of the write safeguards and of their current state."""
-        pid = self.verified.get((self.port_path or "", self.slave))
-        if pid is None:
+        key = (self.port_path or "", self.slave)
+        if key not in self.verified:
             ident = "not verified yet"
+        elif self.verified[key] is None:
+            ident = red("not exposed")
         else:
+            pid = self.verified[key]
+            assert pid is not None
             ident = f"PID 0x{pid:04X} " + (green(KNOWN_PIDS[pid]) if pid in KNOWN_PIDS
                                            else red("unknown"))
+        if key not in self.pcb_cache:
+            pcb_txt = "not detected yet"
+        else:
+            pcb = self.pcb_cache[key]
+            pcb_txt = PCB_NAMES[pcb] if pcb in PCB_NAMES else "unknown"
         state = load_state()
         last = state.get("last_write")
         last_txt = datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M:%S") \
@@ -1640,6 +1906,7 @@ class HeltyShell(cmd.Cmd):
                  (" + other registers with confirmation" if self.expert else ""))
         self.row("Never written", "HR 0-15 (password and non-volatile data)")
         self.row("Model", ident + (yellow("  (PID check disabled)") if self.ignore_pid else ""))
+        self.row("PCB", pcb_txt)
         self.row("Same value", "no write sent")
         self.row("Minimum interval", f"{fmt_s(WRITE_COOLDOWN)} between two writes (except turning off)")
         self.row("Bus", f"{fmt_s(BUS_LISTEN_WRITE)} of listening before writing: best effort, "
@@ -1737,7 +2004,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     """Parses the command line; the arguments after the options end up in args.command."""
     p = argparse.ArgumentParser(
         prog="helty",
-        description="HeltyShell - interactive shell for a Helty Flow40 ventilation unit over Modbus RTU.",
+        description="HeltyShell - interactive shell for a Helty Flow ventilation unit (Flow40, Flow120) over Modbus RTU.",
         epilog="Examples: 'helty' opens the shell; 'helty status' or 'helty speed 2' run one command and exit.",
     )
     p.add_argument("--port", "-p", help="serial port (default: detected automatically)")

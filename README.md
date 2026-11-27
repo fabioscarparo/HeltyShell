@@ -7,8 +7,8 @@
 </h1>
 
 <p align="center">
-  <strong>Interactive shell for a Helty Flow40 ventilation unit over Modbus RTU.<br>
-  Read temperatures and alarms, change the fan speed, inspect any register. One Python file, no dependencies.</strong>
+  <strong>Interactive shell for Helty Flow ventilation units (Flow40, Flow120) over Modbus RTU.<br>
+  Read temperatures, sensors, air counters, configuration and alarms; change the fan speed; inspect any register. One Python file, no dependencies.</strong>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 </p>
 
 
-HeltyShell talks to a **Helty Flow40**, a single-room ventilation unit with heat recovery, through the Modbus terminal block of the unit and an inexpensive **USB-RS485 adapter**. It finds the unit on the bus by itself, shows its state in plain words and lets you change the operating mode from the terminal.
+HeltyShell talks to a **Helty Flow** decentralized ventilation unit with heat recovery (**Flow40**, **Flow120**), through the Modbus terminal block of the unit and an inexpensive **USB-RS485 adapter**. It finds the unit on the bus by itself, detects whether it uses **Green or Blue electronics (PCB)**, adapts to the fitted sensors, shows its state in plain words and lets you change the operating mode from the terminal.
 
 It is meant for the moments when you need to look inside the unit: checking the wiring, finding its Modbus address, exploring its registers or trying commands before building a permanent integration.
 
@@ -34,7 +34,7 @@ The whole tool is a single Python file that drives the serial port directly thro
 
 ### Requirements
 
-- A **Helty Flow40** with the Modbus terminal block: the green 7-position terminal block (1-6 and X) next to the RJ socket.
+- A **Helty Flow40** or **Helty Flow120** with the Modbus terminal block: the green 7-position terminal block (1-6 and X) next to the RJ socket.
 - A **USB-RS485 adapter**, such as the common CH340/CH343, FTDI or CP210x based ones. The shell finds it by itself when it shows up as `/dev/cu.usbserial*`, `/dev/cu.usbmodem*`, `/dev/cu.wchusbserial*`, `/dev/ttyUSB*` or `/dev/ttyACM*`; any other path can be given with `--port`.
 - **macOS or Linux** with **Python 3.9** or later.
 
@@ -42,7 +42,7 @@ The whole tool is a single Python file that drives the serial port directly thro
 
 Connect the adapter to terminals 4 and 5 of the unit:
 
-| Flow40 terminal | Signal | Adapter |
+| Unit terminal | Signal | Adapter |
 |---|---|---|
 | 4 | Modbus + | A (D+) |
 | 5 | Modbus - | B (D-) |
@@ -76,15 +76,27 @@ The exit code is `0` only if the command succeeded: a command blocked by a safeg
 
 ```text
 $ ./helty
-HeltyShell - Helty Flow40 control over Modbus RTU
+HeltyShell - Helty Flow control over Modbus RTU
 Port: /dev/cu.usbserial-110 · 19200 8N1
-✓ Unit found: slave 2, Helty Flow40 (PID 0x1102)
+✓ Unit found: slave 2, Helty Flow (Flow40 / Flow120) (PID 0x1102)
 Type 'help' for the list of commands, 'exit' to quit.
 helty[2]> status
   Mode                Off  (0)
-  Indoor temp.        24.9 °C
-  Outdoor temp.       23.2 °C
+  Indoor temp.        21.6 °C
+  Outdoor temp.       18.0 °C
+  Filter air          219.7 m³
+  Total air           219.7 m³
   Alarms              none
+helty[2]> config
+  PCB                 Green
+  Auto free-cooling   off
+  Sensors             active
+  Panel LED           on
+  Manual FC timer     20 min
+  Heater ON temp.     -14.0 °C
+  Heater OFF temp.    3.0 °C
+  Elite power LED     0 %
+  Elite light timer   infinite (0)
 helty[2]> speed 2
 ✓ Mode: Speed 2
 helty[2]> mode
@@ -108,7 +120,7 @@ Write blocked: HR 5 is protected (password and non-volatile data): the shell nev
 
 | Command | Description |
 |---|---|
-| `status` | Mode, temperatures and alarms |
+| `status` | Mode, temperatures, fitted sensors, air counters, active functions and alarms |
 | `off` | Turns the unit off |
 | `speed <1-4>` | Sets the fan speed |
 | `hyper`, `night`, `freecooling` | Start a preset |
@@ -122,8 +134,9 @@ Mode names also work as commands on their own: `v1` to `v4`, `boost` for Hyper, 
 | Command | Description |
 |---|---|
 | `temp` | Indoor and outdoor temperature |
-| `alarms` | The alarm register, bit by bit |
-| `info` | Port, slave, firmware and model |
+| `alarms` | Alarm and status register (`IR 1006`), bit by bit |
+| `info` | Port, slave, firmware, model, detected PCB (Green/Blue) and fitted sensors |
+| `config` | Unit configuration registers (auto-detects Green or Blue PCB) |
 | `dump [ir\|hr] [from] [to]` | Lists registers one by one (default IR 1000-1020) |
 | `read <ir\|hr> <address> [count]` | Reads raw registers, in decimal, hex and signed |
 | `write <address> <value>` | Writes a holding register, through every safeguard below |
@@ -161,10 +174,10 @@ Every write goes through a single check, in this order:
 1. **Read-only mode.** With `--read-only` or `readonly on`, no write is sent.
 2. **Protected registers.** HR 0-15 hold the password and non-volatile data and are never written, not even in expert mode.
 3. **Allowed registers and values.** Without `--expert`, only HR 1000 (machine state) is writable, with values 0 to 7.
-4. **Model check.** Before writing, the shell verifies that the slave is a Flow40 (PID `0x1102`) and blocks otherwise; `--ignore-pid` allows other models only when you ask for it. A corrupted response is requested again, so a single glitch on the bus does not block the session.
+4. **Model check.** Before writing, the shell verifies that the slave has a known Helty Flow PID (`0x1102`) and blocks otherwise; `--ignore-pid` allows unknown or unexposed PIDs only when you ask for it. A corrupted response is requested again, so a single glitch on the bus does not block the session.
 5. **No needless writes.** If the register already holds the requested value, nothing is sent.
 6. **Minimum interval.** At least 3 seconds between two writes, also across separate runs of `./helty`. Turning the unit off is always allowed.
-7. **Typed confirmation in expert mode.** Writing a register other than HR 1000 requires typing its number.
+7. **Typed confirmation in expert mode.** Writing a register other than HR 1000 requires typing its number. For signed temperature registers (`HR 1070`, `HR 1072`), negative values are accepted and encoded as 16-bit two's complement.
 8. **Free bus.** The shell listens to the bus for 0.3 seconds before writing and blocks the write if it hears another master. This is a best-effort check: a master that polls every 30 or 60 seconds almost always goes unnoticed, so disconnecting it is what really protects the bus.
 9. **Active faults.** If the unit reports a fault (sensors, fans, EEPROM, frost), starting it requires a confirmation.
 10. **No retries.** If the unit does not acknowledge a write, the shell does not repeat it: it reads the register back and reports its current value.
@@ -198,7 +211,7 @@ The exit codes are `0` on success, `1` when the command fails, is blocked or is 
 
 ### Talking to the unit
 
-The Flow40 speaks the **Helty Device Remote Protocol** (HDRP) and the **Helty Device Application Protocol** (HDAP), built on Modbus RTU:
+Helty Flow units (Flow40, Flow120) speak the **Helty Device Remote Protocol** (HDRP) and the **Helty Device Application Protocol** (HDAP), built on Modbus RTU:
 
 | Parameter | Value |
 |---|---|
@@ -209,44 +222,70 @@ The Flow40 speaks the **Helty Device Remote Protocol** (HDRP) and the **Helty De
 
 ### Registers
 
-The map below was read from a Flow40 with firmware 117 (PID `0x1102`). The shell shows these descriptions in `dump` and `read`.
+Helty ships Flow units with two PCB revisions: **Green PCB** and **Blue PCB** (*Elettronica Verde* / *Elettronica Blu*). Input registers and machine state control (`HR 1000`) are shared; configuration holding registers differ between the two PCBs. HeltyShell detects the PCB automatically by probing `HR 1060` (Green) vs `HR 1101`/`1085`/`1096` (Blue).
 
-| Register | Content | Notes |
+#### Input registers (`FC 04`)
+
+| Register | Content | Unit / Notes |
 |---|---|---|
-| HR 1000 | Machine state | 0 off, 1-4 speed, 5 Hyper, 6 Night, 7 Free cooling |
-| HR 0-15 | Password and non-volatile data | Never written |
-| IR 1000 | Indoor temperature | Signed tenths of °C |
-| IR 1001 | Outdoor temperature | Signed tenths of °C, below zero in winter |
-| IR 1005 | CO2 (ppm) | No sensor on the Flow40 |
-| IR 1006 | Alarms | Bitmask, see below |
-| IR 1010 | Unknown | Maybe an hour counter; same value as IR 1020 |
-| IR 1011 | Maybe a temperature | Tenths of °C? |
-| IR 1012 | Firmware version | |
-| IR 1013 | Product ID | `0x1102` for the Flow40 |
-| IR 1015 | VOC (ppm) | No sensor on the Flow40 |
+| IR 1000 | Indoor temperature | Signed `×0.1 °C` |
+| IR 1001 | Outdoor temperature | Signed `×0.1 °C`, below zero in winter |
+| IR 1004 | Relative humidity | `×0.1 %` (fallback `400` = `40.0 %` when sensor is not fitted) |
+| IR 1005 | CO2eq / CO2 | `ppm` (when CO2 sensor is fitted) |
+| IR 1006 | Alarms and status flags | 16-bit bitmask, see below |
+| IR 1010 | Partial filter air counter | `×0.1 m³` |
+| IR 1011 | Temperature? | `×0.1 °C` (observed equal to IR 1000) |
+| IR 1012 | Firmware version | e.g. `117` |
+| IR 1013 | Product ID (PID) | `0x1102` on tested Flow40 and Flow120 (Green PCB) |
+| IR 1015 | VOC / IAQ | `ppb` or VOC index (when sensor is fitted) |
+| IR 1020 | Total air volume counter | `×0.1 m³` |
 
-The alarm register (IR 1006) uses one bit per condition:
+The alarm and status register (`IR 1006`) uses all 16 bits:
 
-| Bit | Meaning |
-|---|---|
-| `0x0001` | Internal sensor fault |
-| `0x0002` | External sensor fault |
-| `0x0004` | Internal fan fault |
-| `0x0008` | External fan fault |
-| `0x0010` | EEPROM error |
-| `0x0020` | Frost alarm |
-| `0x0040`, `0x0080` | High and low humidity (require the humidity sensor) |
-| `0x0100` | Temperature delta |
-| `0x0200` | CO2 alarm (requires the CO2 sensor) |
-| `0x0400` | Filter alarm |
-| `0x1000` | Humidity sensor missing |
-| `0x4000` | CO2 sensor missing |
+| Bit | Meaning | Kind |
+|---|---|---|
+| `0x0001` | Internal sensor fault | Alarm |
+| `0x0002` | External sensor fault | Alarm |
+| `0x0004` | Internal fan fault | Alarm |
+| `0x0008` | External fan fault | Alarm |
+| `0x0010` | EEPROM error | Alarm |
+| `0x0020` | Frost alarm (ICE / indoor temp.) | Alarm |
+| `0x0040` | High humidity | Alarm |
+| `0x0080` | High/low humidity | Alarm |
+| `0x0100` | Temperature delta / low temperature | Alarm |
+| `0x0200` | CO2/VOC alarm | Alarm |
+| `0x0400` | Filter alarm | Alarm |
+| `0x0800` | Free-heating active | Status |
+| `0x1000` | Humidity sensor not fitted | Info |
+| `0x2000` | Free-cooling active | Status |
+| `0x4000` | CO2/VOC sensor not fitted | Info |
+| `0x8000` | Automatic free-cooling (Blue PCB only) | Status |
 
-On a Flow40 the last two bits are always set, because the unit has neither sensor: a healthy unit reads `0x5000` (20480), and `status` does not list those two bits as alarms.
+`status` and `monitor` inspect `0x1000` and `0x4000` dynamically: humidity, CO2 and VOC are displayed only when the corresponding sensor is fitted, and operational status flags (`0x0800`, `0x2000`, `0x8000`) are shown as active functions rather than alarms.
+
+#### Holding registers (`FC 03` / `FC 06`)
+
+| Register | Range / Unit | Content | Green PCB | Blue PCB |
+|---|---|---|---|---|
+| HR 0-15 | | Password and non-volatile data (never written) | - | - |
+| HR 1000 | `0-7` | Machine state (`0` off, `1-4` speed, `5` Hyper, `6` Night, `7` Free cooling) | yes | yes |
+| HR 1051 | `0-9999 min` | Manual free-cooling timer (default `20`) | yes* | yes |
+| HR 1060 | bitmask | `ConfigStatus`: `0x01` AutoFC, `0x02` No sensors, `0x04` Panel LED off | yes | no |
+| HR 1063 | `0-100 %` | Power LED intensity (Elite models only) | yes | no |
+| HR 1064 | `0-999 s` | Light timer, `0` = infinite (Elite models only) | yes | no |
+| HR 1070 | `-200..100` (`×0.1 °C`) | Heater ON temperature (signed 16-bit) | yes | yes |
+| HR 1072 | `-400..400` (`×0.1 °C`) | Heater OFF temperature (signed 16-bit) | yes | yes |
+| HR 1085 | `0-1` | Exclude sensors (`0` active, `1` excluded) | no | yes |
+| HR 1096 | `0-1` | Panel LED (`0` on, `1` off) | no | yes |
+| HR 1100 | `0x4550` | Reset partial filter counter (`m³`) | no | yes |
+| HR 1101 | `0-1` | Free-cooling mode (`0` manual, `1` auto) | no | yes |
+| HR 1117 | `1-254` | Modbus slave ID (default `2`) | no | yes |
+
+*\*Helty's documentation marks `HR 1051` as Blue PCB only, but it also responds (`20` min) on tested Green PCB units.*
 
 ### Finding the unit
 
-At start-up the shell tries the last address that worked on that port, then the factory address 2. If neither responds it scans the whole bus (1-247, about 40 seconds) and checks the product ID of every device that answers. When it finds a Flow40 it remembers the port and the address, so the next start is immediate.
+At start-up the shell tries the last address that worked on that port, then the factory address 2. If neither responds it scans the whole bus (1-247, about 40 seconds) and checks the product ID of every device that answers. When it finds a known Helty unit it remembers the port and the address, so the next start is immediate.
 
 With several serial devices connected, for example the adapter and a development board, it uses the port where the unit was found last time. It never tries the other ports at random: opening a port can reset boards such as an ESP32.
 
@@ -272,13 +311,13 @@ The shell keeps its files next to the script:
 
 ## Tests
 
-The tests run against a **Flow40 simulated on a pseudo-terminal**, so neither the unit nor the adapter is needed:
+The tests run against **simulated Helty Flow units (Green and Blue PCB) on a pseudo-terminal**, so neither the unit nor the adapter is needed:
 
 ```bash
 python3 -m unittest -v test_helty_shell
 ```
 
-The simulated unit can corrupt its responses on request, which lets the tests cover the safeguards, noisy buses, exit codes, Ctrl+C, the remembered port, exclusive access and Tab completion. They use a temporary directory and never touch the real state and log files.
+The simulated units can corrupt their responses on request, which lets the tests cover Green/Blue PCB detection, fitted vs unfitted sensors, operational status flags, safeguards, signed expert writes, noisy buses, exit codes, Ctrl+C, the remembered port, exclusive access and Tab completion. They use a temporary directory and never touch the real state and log files.
 
 ---
 
@@ -291,18 +330,18 @@ assets/
 
 helty                    launcher: ./helty [options] [command]
 helty_shell.py           the whole shell: serial port, Modbus RTU client, safeguards, commands
-test_helty_shell.py      tests against a simulated Flow40
+test_helty_shell.py      tests against simulated Helty Flow units (Green and Blue PCB)
 ```
 
 ---
 
 ## Known limits
 
-HeltyShell has been developed and tested on macOS with a Flow40 (firmware 117, PID `0x1102`) and a CH343-based USB-RS485 adapter. Linux uses the same `termios` interfaces and its device names are recognised, but it has not been tried with real hardware. Windows is not supported.
+HeltyShell has been developed and tested on macOS with a **Flow40** and a **Flow120** (both Green PCB, firmware 117, PID `0x1102`) using USB-RS485 adapters. Linux uses the same `termios` interfaces and its device names are recognised, but it has not been tried with real hardware. Windows is not supported.
 
-Only the Flow40 product ID is recognised. Other Helty units may speak the same protocol, but writes stay blocked unless the shell is started with `--ignore-pid`.
+Blue PCB support (`config`, PCB auto-detection, Blue-specific registers and `IR 1006` bit `0x8000`) is implemented from Helty's official Modbus register documentation and covered by the simulated test suite, but has not yet been tested against a physical Blue PCB unit.
 
-The register map comes from reading a real unit: some registers are still unknown, and their descriptions in the shell are marked as guesses.
+Only PID `0x1102` is recognised out of the box. Other Helty units or firmware revisions that expose a different PID (or omit `IR 1013`) can be used with `--ignore-pid`.
 
 ---
 
@@ -310,4 +349,4 @@ The register map comes from reading a real unit: some registers are still unknow
 
 HeltyShell is a **personal project**, provided as is: use it at your own risk. Opening the unit and connecting anything to it may affect its warranty.
 
-It is **not affiliated with, endorsed by, or developed by Helty**. Helty and Flow40 are trademarks of their respective owners, used only to describe compatibility and the hardware used during development.
+It is **not affiliated with, endorsed by, or developed by Helty**. Helty, Flow40 and Flow120 are trademarks of their respective owners, used only to describe compatibility and the hardware used during development.
